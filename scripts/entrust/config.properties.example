@@ -1,0 +1,26 @@
+# --- Sender's Entrust digital ID ---
+entrust.profile=C:/Entrust/profiles/sender.epf
+# Entrust directory used for certificate chain and CRL checks
+entrust.directory.host=entrust-dir.example.com
+entrust.directory.port=389
+
+# --- Directory used to expand the email group and fetch member certificates ---
+# Usually the same Entrust directory; can be AD or another LDAP server (use ldaps:// if possible)
+ldap.url=ldap://entrust-dir.example.com:389
+ldap.searchBase=o=Example,c=US
+# Leave empty for an anonymous bind; password comes from LDAP_BIND_PASSWORD
+ldap.bindDn=
+
+# true  = do not send if any member has no valid encryption certificate
+# false = send to the members that have one, and list the ones that were skipped
+recipients.failOnMissingCertificate=true
+
+# --- SMTP ---
+mail.from=sender@example.com
+# GROUP = To: the list address | MEMBERS_BCC = Bcc: each member individually
+mail.addressMode=GROUP
+smtp.host=smtp.example.com
+smtp.port=587
+smtp.starttls=true
+# Leave empty for no SMTP auth; password comes from SMTP_PASSWORD
+smtp.user=

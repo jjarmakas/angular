@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+
+  <groupId>com.example.entrust</groupId>
+  <artifactId>entrust-group-smime</artifactId>
+  <version>1.0.0</version>
+  <packaging>jar</packaging>
+
+  <properties>
+    <maven.compiler.source>1.8</maven.compiler.source>
+    <maven.compiler.target>1.8</maven.compiler.target>
+    <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+    <!-- Point this at your Entrust Authority Security Toolkit for Java install,
+         e.g. mvn package -Dentrust.home=C:/Entrust/etjava -->
+    <entrust.home>${project.basedir}/lib</entrust.home>
+  </properties>
+
+  <dependencies>
+    <!-- Entrust Toolkit for Java (licensed, not on Maven Central).
+         Contains com.entrust.toolkit.* plus the bundled iaik.* JCE / S/MIME classes.
+         Alternatively install it locally:
+           mvn install:install-file -Dfile=enttoolkit.jar -DgroupId=com.entrust
+               -DartifactId=enttoolkit -Dversion=local -Dpackaging=jar -->
+    <dependency>
+      <groupId>com.entrust</groupId>
+      <artifactId>enttoolkit</artifactId>
+      <version>local</version>
+      <scope>system</scope>
+      <systemPath>${entrust.home}/enttoolkit.jar</systemPath>
+    </dependency>
+
+    <!-- JavaMail for Java 8 -->
+    <dependency>
+      <groupId>com.sun.mail</groupId>
+      <artifactId>javax.mail</artifactId>
+      <version>1.6.2</version>
+    </dependency>
+  </dependencies>
+</project>
