@@ -1,0 +1,831 @@
+===============================================================================
+ CALLING A SPRING BOOT APP IN AN OCI CONTAINER INSTANCE FROM ORACLE APEX
+ (AUTONOMOUS DATABASE) THROUGH A PRIVATE HTTPS OCI LOAD BALANCER
+ USING A PRIVATE CA OR SELF-SIGNED CERTIFICATE
+ Step-by-step implementation guide
+===============================================================================
+
+CONSTRAINTS THIS GUIDE IS WRITTEN FOR
+  * The load balancer is PRIVATE (no public IP, nothing exposed to the
+    internet).
+  * TLS certificates are issued by a PRIVATE CA (OCI Certificates or your own)
+    or are SELF-SIGNED. No public CA certificates are used.
+
+CONTENTS
+  0.  Architecture overview
+  1.  Prerequisites and values to collect
+  2.  Networking: VCN, subnets, gateways
+  3.  Network Security Groups (NSGs)
+  4.  Prepare the Spring Boot application
+  5.  Push the image to OCI Container Registry (OCIR)
+  6.  Create the Container Instance
+  7.  Create the TLS certificate (private CA or self-signed)
+  8.  Create the private Load Balancer
+  9.  Private DNS
+  10. Autonomous Database private endpoint and outbound routing
+  11. Autonomous Database network ACLs
+  12. Load the CA certificate into a wallet in ADB (MANDATORY)
+  13. Call the service from APEX
+  14. Testing and verification
+  15. Troubleshooting
+  16. Security hardening checklist
+  17. Operational notes (deployments, certificate rotation)
+
+
+-------------------------------------------------------------------------------
+0. ARCHITECTURE OVERVIEW
+-------------------------------------------------------------------------------
+
+  +-------------------------- VCN 10.0.0.0/16 ------------------------------+
+  |                                                                         |
+  |  adb-subnet 10.0.3.0/24       lb-subnet 10.0.1.0/24                     |
+  |  +----------------------+     +----------------------+                  |
+  |  | Autonomous Database  |     | PRIVATE Load Balancer|                  |
+  |  | private endpoint     |---->| HTTPS listener :443  |                  |
+  |  | APEX / UTL_HTTP      | 443 | cert from private CA |                  |
+  |  | + wallet w/ CA cert  |     | (TLS terminates here)|                  |
+  |  +----------------------+     +----------+-----------+                  |
+  |                                          | HTTP :8080                   |
+  |                               app-subnet | 10.0.2.0/24                  |
+  |                               +----------v-----------+                  |
+  |                               | Container Instance   |                  |
+  |                               | Spring Boot app      |                  |
+  |                               +----------------------+                  |
+  |                                                                         |
+  |  Private DNS zone: api.myapp.internal  A  <LB private IP>               |
+  +-------------------------------------------------------------------------+
+
+Key points:
+  * Autonomous Database (Serverless) only allows outbound UTL_HTTP /
+    APEX_WEB_SERVICE calls over HTTPS, and it validates the server
+    certificate chain AND the host name.
+  * To reach a PRIVATE load balancer, the ADB must have a PRIVATE ENDPOINT in
+    the same VCN (or a peered VCN) and its outbound connections must be routed
+    through that private endpoint (step 10).
+  * ADB does not trust a private CA or a self-signed certificate by default.
+    The CA certificate (or the self-signed certificate) must be loaded into a
+    wallet in the database and that wallet referenced in every call (step 12).
+  * The URL must use a HOST NAME that matches the certificate's SAN, resolved
+    by a private DNS zone (step 9). Calling the LB by IP address will fail
+    host-name verification.
+
+
+-------------------------------------------------------------------------------
+1. PREREQUISITES AND VALUES TO COLLECT
+-------------------------------------------------------------------------------
+
+Required:
+  * OCI tenancy and a compartment, e.g. "app-compartment".
+  * IAM permissions to manage: virtual-network-family, load-balancers,
+    compute-container-family, repos, dns, autonomous-database-family,
+    object-family, and (option 7A) certificate-authority-family,
+    certificates, vaults, keys.
+  * Autonomous Database (Serverless) with APEX, and the ADMIN password.
+  * Docker / Podman locally to build the image.
+  * openssl (option 7B) and Oracle "orapki" (step 12). orapki is shipped with
+    an Oracle Database home or a full Oracle Client install. An easy source is
+    the Oracle Database Free container image:
+        docker run --rm -it -v "$PWD:/work" \
+          container-registry.oracle.com/database/free:latest bash
+        $ORACLE_HOME/bin/orapki ...
+  * A bastion/compute VM or OCI Cloud Shell with private network access in
+    the VCN, for testing (step 14).
+
+Worksheet (values used throughout this guide):
+
+  REGION ...................... e.g. eu-frankfurt-1   (region key: fra)
+  TENANCY_NAMESPACE ........... (Tenancy details > Object storage namespace)
+  COMPARTMENT ................. app-compartment
+  VCN ......................... app-vcn  10.0.0.0/16
+  LB_SUBNET ................... lb-subnet   10.0.1.0/24 (private)
+  APP_SUBNET .................. app-subnet  10.0.2.0/24 (private)
+  ADB_SUBNET .................. adb-subnet  10.0.3.0/24 (private)
+  CONTAINER_PRIVATE_IP ........ e.g. 10.0.2.10
+  APP_PORT .................... 8080
+  HEALTH_PATH ................. /actuator/health
+  LB_PRIVATE_IP ............... (assigned when the LB is created)
+  API_HOSTNAME ................ api.myapp.internal
+  PRIVATE_DNS_ZONE ............ myapp.internal
+  APEX_ENGINE_SCHEMA .......... e.g. APEX_240200 (see step 11)
+  APEX_PARSING_SCHEMA ......... your workspace schema, e.g. MYAPP
+  WALLET_DIR_PATH ............. (from step 12.4)
+
+About the host name: because no public CA is involved, you can use any
+private name you like. Use a name you will never need publicly, e.g.
+"api.myapp.internal" or a sub-domain of your corporate internal domain.
+
+
+-------------------------------------------------------------------------------
+2. NETWORKING: VCN, SUBNETS, GATEWAYS
+-------------------------------------------------------------------------------
+
+2.1  Create the VCN
+     Networking > Virtual Cloud Networks > Create VCN
+       Name: app-vcn     IPv4 CIDR: 10.0.0.0/16
+       Enable "Use DNS hostnames in this VCN".
+
+2.2  Gateways
+     * Service Gateway - "All <region> Services in Oracle Services Network".
+         Lets the container instance pull images from OCIR and ship logs
+         without any internet access.
+     * NAT Gateway - OPTIONAL, only if the Spring Boot app or APEX must call
+         internet services.
+     * NO Internet Gateway is needed.
+
+2.3  Route table "private-rt" (used by all three subnets)
+       Destination: All <region> Services in OSN -> Service Gateway
+       Destination: 0.0.0.0/0                    -> NAT Gateway (optional)
+     Traffic between subnets inside the VCN is routed implicitly.
+
+2.4  Subnets (all PRIVATE: "Prohibit public IP addresses on VNICs")
+       lb-subnet   10.0.1.0/24   route table private-rt
+       app-subnet  10.0.2.0/24   route table private-rt
+       adb-subnet  10.0.3.0/24   route table private-rt
+
+
+-------------------------------------------------------------------------------
+3. NETWORK SECURITY GROUPS (NSGs)
+-------------------------------------------------------------------------------
+
+Networking > VCN > app-vcn > Network Security Groups > Create.
+
+3.1  nsg-adb  (attached to the ADB private endpoint)
+       Ingress: TCP 1522 from admin/client CIDRs   (SQL*Net)
+       Ingress: TCP 443  from admin/client CIDRs   (APEX / Database Actions)
+       Egress : TCP 443  to nsg-lb                 <-- the outbound API call
+       Egress : TCP 443  to "All <region> Services in OSN"
+                (needed for DBMS_CLOUD access to Object Storage in step 12,
+                 because outbound traffic will go through the private endpoint)
+
+3.2  nsg-lb   (attached to the load balancer)
+       Ingress: TCP 443  from nsg-adb
+       Ingress: TCP 443  from the bastion / test VM (optional, for testing)
+       Egress : TCP 8080 to nsg-app
+       Without the egress rule the LB health check fails ("Critical").
+
+3.3  nsg-app  (attached to the container instance)
+       Ingress: TCP 8080 from nsg-lb
+       Egress : TCP 443  to "All <region> Services in OSN" (OCIR pull, logs)
+       Egress : 0.0.0.0/0 (optional, only if the app calls external services)
+
+Keep the subnets' default security lists empty or restrictive; the NSGs
+carry the rules.
+
+
+-------------------------------------------------------------------------------
+4. PREPARE THE SPRING BOOT APPLICATION
+-------------------------------------------------------------------------------
+
+4.1  application.properties
+
+       server.port=8080
+       server.address=0.0.0.0
+       # TLS terminates at the LB; honour X-Forwarded-* so redirects use https
+       server.forward-headers-strategy=framework
+
+       management.endpoints.web.exposure.include=health
+       management.endpoint.health.show-details=never
+
+     Add dependency spring-boot-starter-actuator.
+
+4.2  The health path must return HTTP 200 without authentication. With
+     Spring Security:
+
+       http.authorizeHttpRequests(a -> a
+               .requestMatchers("/actuator/health", "/actuator/health/**").permitAll()
+               .anyRequest().authenticated());
+
+4.3  Protect the API even though it is private (defence in depth). Options
+     APEX supports natively via Web Credentials:
+       * HTTP Basic authentication
+       * API key in a header, e.g. "X-API-Key: <secret>"
+       * OAuth2 Client Credentials
+
+4.4  Dockerfile (match CPU architecture to the shape: x86 for
+     CI.Standard.E4.Flex / E5.Flex, ARM for CI.Standard.A1.Flex):
+
+       FROM eclipse-temurin:21-jre
+       WORKDIR /app
+       COPY target/app.jar app.jar
+       EXPOSE 8080
+       ENTRYPOINT ["java","-XX:MaxRAMPercentage=75","-jar","/app/app.jar"]
+
+4.5  Build and test locally:
+
+       mvn clean package
+       docker build -t myapp:1.0 .
+       docker run -p 8080:8080 myapp:1.0
+       curl http://localhost:8080/actuator/health      -> {"status":"UP"}
+
+
+-------------------------------------------------------------------------------
+5. PUSH THE IMAGE TO OCI CONTAINER REGISTRY (OCIR)
+-------------------------------------------------------------------------------
+
+5.1  Profile > My profile > Auth tokens > Generate token.
+
+5.2  Developer Services > Container Registry > Create repository
+       Name: myapp, Access: Private, compartment: app-compartment.
+
+5.3  Log in, tag, push:
+
+       docker login <region-key>.ocir.io
+         Username: <TENANCY_NAMESPACE>/<username>
+                   (identity domains: <TENANCY_NAMESPACE>/<domain>/<username>)
+         Password: <auth token>
+
+       docker tag  myapp:1.0 <region-key>.ocir.io/<TENANCY_NAMESPACE>/myapp:1.0
+       docker push           <region-key>.ocir.io/<TENANCY_NAMESPACE>/myapp:1.0
+
+5.4  Let container instances pull the private image (resource principal):
+
+       Dynamic group "ci-dg":
+         ALL {resource.type='computecontainerinstance',
+              resource.compartment.id='<compartment OCID>'}
+
+       Policy:
+         Allow dynamic-group ci-dg to read repos in compartment app-compartment
+
+     (Alternatively, enter registry username/auth token when creating the
+      container instance.)
+
+
+-------------------------------------------------------------------------------
+6. CREATE THE CONTAINER INSTANCE
+-------------------------------------------------------------------------------
+
+Developer Services > Containers > Container Instances > Create.
+
+6.1  Name: myapp-ci, compartment, availability domain.
+6.2  Shape: CI.Standard.E4.Flex, e.g. 1 OCPU / 4 GB.
+6.3  Networking:
+       VCN: app-vcn,  Subnet: app-subnet
+       Public IP: none (subnet is private)
+       Private IP: set explicitly, e.g. 10.0.2.10 (predictable LB backend)
+       NSG: nsg-app
+6.4  Container:
+       Image: <region-key>.ocir.io/<namespace>/myapp:1.0
+       Environment: SPRING_PROFILES_ACTIVE=prod, etc.
+       (Keep secrets in OCI Vault and read them at startup.)
+       Restart policy: Always
+6.5  Create, wait for ACTIVE, check container logs for "Started ...".
+6.6  Record CONTAINER_PRIVATE_IP.
+
+
+-------------------------------------------------------------------------------
+7. CREATE THE TLS CERTIFICATE (PRIVATE CA OR SELF-SIGNED)
+-------------------------------------------------------------------------------
+
+Requirements for the LB certificate (whichever option you choose):
+  * Subject Alternative Name (SAN) DNS entry = API_HOSTNAME
+    (api.myapp.internal). Do not rely on CN only.
+  * RSA 2048+ (or ECDSA P-256/P-384) key, SHA-256 signature.
+  * Extended Key Usage: serverAuth.
+  * If issued by an intermediate CA, the LB must present leaf + intermediate.
+
+Choose ONE option:
+
+  7A  OCI Certificates service with a private CA     (RECOMMENDED)
+      + certificate is attached to the LB natively
+      + automatic renewal of the leaf certificate; because the CA stays the
+        same, the ADB wallet does NOT need to change on renewal
+  7B  Your own CA created with openssl (or your corporate/enterprise CA)
+  7C  Pure self-signed certificate (dev/test only; every renewal requires a
+      wallet update in ADB)
+
+-------------------------------------------------------------------------------
+7A. OCI CERTIFICATES SERVICE - PRIVATE CA
+-------------------------------------------------------------------------------
+
+7A.1 Create a Vault and an HSM-protected key for the CA:
+       Identity & Security > Vault > Create Vault  (name: ca-vault)
+       Create Key: name ca-key, Protection Mode: HSM,
+                   algorithm RSA (e.g. 4096) or ECDSA.
+
+7A.2 Policies so the Certificates service can use the key:
+       Dynamic group "ca-dg":
+         resource.type='certificateauthority'
+       Policies:
+         Allow dynamic-group ca-dg to use keys in compartment app-compartment
+         Allow dynamic-group ca-dg to manage objects in compartment app-compartment
+
+7A.3 Create the Certificate Authority:
+       Identity & Security > Certificates > Certificate Authorities > Create
+         Type: Root Certificate Authority
+         Name: myapp-root-ca, Common Name: MyApp Internal Root CA
+         Vault: ca-vault, Key: ca-key, Signing algorithm: SHA256_WITH_RSA
+         Validity: e.g. 10 years
+       (Optional best practice: create a Subordinate CA under it and issue
+        leaf certificates from the subordinate.)
+
+7A.4 Issue the server certificate:
+       Certificates > Create Certificate
+         Type: "Issued by internal CA"
+         Issuer: myapp-root-ca (or the subordinate CA)
+         Profile: TLS Server
+         Common Name: api.myapp.internal
+         Subject Alternative Names: DNS = api.myapp.internal
+         Validity: e.g. 1 year
+         Rules: enable renewal (e.g. renew 30 days before expiry)
+
+7A.5 Download the CA certificate(s) for the ADB wallet (step 12):
+       Certificate Authorities > myapp-root-ca > Versions > current version
+         > "View Content" > copy the PEM certificate -> save as root-ca.crt
+       If you used a subordinate CA, also save its certificate as
+       intermediate-ca.crt.
+
+-------------------------------------------------------------------------------
+7B. YOUR OWN CA WITH OPENSSL
+-------------------------------------------------------------------------------
+
+(If your company already operates an internal CA, request a server
+ certificate with the SAN below and get the root/intermediate certs from
+ the PKI team; then continue at step 7B.4.)
+
+7B.1 Create the root CA (keep root-ca.key offline and secure):
+
+       openssl req -x509 -new -nodes -newkey rsa:4096 -sha256 -days 3650 \
+         -keyout root-ca.key -out root-ca.crt \
+         -subj "/O=MyCompany/CN=MyApp Internal Root CA" \
+         -addext "basicConstraints=critical,CA:TRUE" \
+         -addext "keyUsage=critical,keyCertSign,cRLSign"
+
+7B.2 Create the server key and CSR:
+
+       openssl req -new -nodes -newkey rsa:2048 -sha256 \
+         -keyout server.key -out server.csr \
+         -subj "/O=MyCompany/CN=api.myapp.internal"
+
+7B.3 Sign it with the CA, adding the SAN:
+
+       cat > server.ext <<'EOF'
+       basicConstraints=CA:FALSE
+       keyUsage=critical,digitalSignature,keyEncipherment
+       extendedKeyUsage=serverAuth
+       subjectAltName=DNS:api.myapp.internal
+       EOF
+
+       openssl x509 -req -in server.csr -CA root-ca.crt -CAkey root-ca.key \
+         -CAcreateserial -out server.crt -days 397 -sha256 -extfile server.ext
+
+7B.4 Check the result:
+
+       openssl x509 -in server.crt -noout -text | grep -A1 "Subject Alternative Name"
+       openssl verify -CAfile root-ca.crt server.crt     -> server.crt: OK
+
+7B.5 Import it so the LB can use it - either:
+       a) Identity & Security > Certificates > Create Certificate > "Imported"
+          Certificate: server.crt
+          Certificate chain: root-ca.crt (plus intermediate if any)
+          Private key: server.key
+       b) or directly on the LB: Load Balancer > Certificates and ciphers >
+          Add certificate ("Load balancer managed certificate"):
+          SSL certificate: server.crt, CA certificate: root-ca.crt,
+          Private key: server.key
+
+-------------------------------------------------------------------------------
+7C. PURE SELF-SIGNED CERTIFICATE (DEV/TEST ONLY)
+-------------------------------------------------------------------------------
+
+       openssl req -x509 -new -nodes -newkey rsa:2048 -sha256 -days 365 \
+         -keyout server.key -out server.crt \
+         -subj "/CN=api.myapp.internal" \
+         -addext "subjectAltName=DNS:api.myapp.internal" \
+         -addext "extendedKeyUsage=serverAuth"
+
+     Import it as in 7B.5 (no separate CA certificate).
+     In step 12 the trusted certificate in the wallet is server.crt itself.
+     Every time this certificate is replaced, the ADB wallet must be updated
+     too - that is why 7A or 7B is preferred.
+
+
+-------------------------------------------------------------------------------
+8. CREATE THE PRIVATE LOAD BALANCER
+-------------------------------------------------------------------------------
+
+Networking > Load Balancers > Create Load Balancer > "Load Balancer"
+(Layer 7; the Network Load Balancer cannot terminate TLS).
+
+8.1  Details
+       Name: myapp-lb
+       Visibility: PRIVATE
+       Shape: Flexible, min 10 Mbps, max e.g. 100 Mbps
+       VCN: app-vcn, Subnet: lb-subnet
+       NSG: nsg-lb
+
+8.2  Backends
+       Policy: Weighted Round Robin
+       Container instances are not offered as compute instances; choose
+       "IP addresses" and add:
+           IP 10.0.2.10   Port 8080   Weight 1
+       Do not let the wizard add security-list rules (NSGs are used).
+
+       Health check:
+           Protocol HTTP, Port 8080, URL path /actuator/health,
+           Status code 200, Interval 10000 ms, Timeout 3000 ms, Retries 3
+
+       Backend SSL: off (traffic LB -> container stays inside the private
+       subnet). For end-to-end TLS see step 16.
+
+8.3  Listener
+       Name: https-443
+       Protocol: HTTPS, Port: 443
+       Certificate:
+         7A -> "Certificate service managed certificate", select
+               api.myapp.internal
+         7B/7C -> the imported certificate, or the LB managed certificate
+       Cipher suite: a TLS 1.2/1.3 policy (e.g. the default
+       oci-default-http2-tls-12-13-ssl-cipher-suite-v1 or
+       oci-modern-ssl-cipher-suite-v1).
+       Idle timeout: 60 s (raise if API calls take longer).
+
+8.4  Logging: enable Access and Error logs.
+
+8.5  Create, wait for ACTIVE, record LB_PRIVATE_IP (e.g. 10.0.1.25).
+
+8.6  Backend Sets > backend health must be OK. If "Critical": check nsg-lb
+     egress 8080, nsg-app ingress 8080, and that the health URL returns 200.
+
+
+-------------------------------------------------------------------------------
+9. PRIVATE DNS
+-------------------------------------------------------------------------------
+
+9.1  Networking > DNS management > Private zones > Create zone
+       Zone name: myapp.internal
+       Create in: the default private view of app-vcn
+         (Networking > VCN > app-vcn > DNS Resolver shows the default view)
+
+9.2  Add record:
+       api.myapp.internal   A   <LB_PRIVATE_IP>   TTL 300
+     Publish changes.
+
+9.3  Verify from the bastion/test VM in the VCN:
+       nslookup api.myapp.internal          -> LB_PRIVATE_IP
+
+
+-------------------------------------------------------------------------------
+10. AUTONOMOUS DATABASE PRIVATE ENDPOINT AND OUTBOUND ROUTING
+-------------------------------------------------------------------------------
+
+10.1 Give the ADB a private endpoint (at creation, or later:
+     ADB details > More actions > Update network access >
+     "Private endpoint access only"):
+       VCN: app-vcn, Subnet: adb-subnet, NSG: nsg-adb.
+     (If the ADB lives in a different VCN, peer the VCNs with a DRG / LPG and
+      add routes + NSG rules for 10.0.1.0/24, and associate the private DNS
+      zone's view with that VCN's resolver.)
+
+10.2 Route outbound connections through the private endpoint. By default ADB
+     sends outbound calls over the public route and can NOT reach a private
+     LB. As ADMIN:
+
+       ALTER DATABASE PROPERTY SET ROUTE_OUTBOUND_CONNECTIONS = 'PRIVATE_ENDPOINT';
+
+     Check:
+       SELECT property_value FROM database_properties
+        WHERE property_name = 'ROUTE_OUTBOUND_CONNECTIONS';
+
+     Effects:
+       * Outbound traffic follows the adb-subnet route table and nsg-adb
+         egress rules.
+       * Host names are resolved by the VCN resolver, so the private zone
+         myapp.internal is used.
+       * Access to Object Storage (DBMS_CLOUD, step 12) now needs the Service
+         Gateway route (step 2.3) and nsg-adb egress to OSN (step 3.1).
+
+
+-------------------------------------------------------------------------------
+11. AUTONOMOUS DATABASE NETWORK ACLs
+-------------------------------------------------------------------------------
+
+Connect as ADMIN (Database Actions > SQL, or SQL*Plus/SQLcl).
+
+11.1 Find the APEX engine schema (APEX_WEB_SERVICE and REST Data Sources
+     run as this user):
+
+       SELECT username FROM dba_users
+        WHERE username LIKE 'APEX\_2%' ESCAPE '\'
+        ORDER BY username DESC;
+       -- take the current one, e.g. APEX_240200
+
+11.2 Grant HTTP access on the host to the APEX engine schema and to the
+     parsing schema:
+
+       BEGIN
+         FOR p IN (SELECT 'APEX_240200' AS principal FROM dual
+                   UNION ALL
+                   SELECT 'MYAPP'       FROM dual)
+         LOOP
+           DBMS_NETWORK_ACL_ADMIN.APPEND_HOST_ACE(
+             host       => 'api.myapp.internal',
+             lower_port => 443,
+             upper_port => 443,
+             ace        => xs$ace_type(
+                             privilege_list => xs$name_list('http'),
+                             principal_name => p.principal,
+                             principal_type => xs_acl.ptype_db));
+         END LOOP;
+       END;
+       /
+
+11.3 Verify:
+       SELECT host, lower_port, upper_port, principal, privilege
+         FROM dba_host_aces
+        WHERE host = 'api.myapp.internal';
+
+     After an APEX upgrade the engine schema changes (e.g. APEX_250100);
+     re-check the ACE then.
+
+
+-------------------------------------------------------------------------------
+12. LOAD THE CA CERTIFICATE INTO A WALLET IN ADB  (MANDATORY)
+-------------------------------------------------------------------------------
+
+Because the certificate is not from a public CA, ADB will reject the TLS
+handshake (ORA-29024) unless you give it a wallet that trusts your CA.
+
+Which certificate(s) go into the wallet:
+  7A / 7B  -> root CA certificate (root-ca.crt) and any intermediate CA
+  7C       -> the self-signed server certificate (server.crt)
+Do NOT put the server private key in this wallet; it only needs trusted
+certificates.
+
+12.1 Create an auto-login wallet with orapki:
+
+       orapki wallet create  -wallet ./apiwallet -pwd 'WalletPwd#2026' -auto_login
+       orapki wallet add     -wallet ./apiwallet -trusted_cert \
+                             -cert ./root-ca.crt -pwd 'WalletPwd#2026'
+       # only if you have one:
+       orapki wallet add     -wallet ./apiwallet -trusted_cert \
+                             -cert ./intermediate-ca.crt -pwd 'WalletPwd#2026'
+       orapki wallet display -wallet ./apiwallet
+
+     The file needed in ADB is apiwallet/cwallet.sso.
+
+12.2 Upload cwallet.sso to a PRIVATE Object Storage bucket, e.g.
+     bucket "adb-wallets".
+
+12.3 Create a credential for Object Storage (as ADMIN). Either a user + auth
+     token:
+
+       BEGIN
+         DBMS_CLOUD.CREATE_CREDENTIAL(
+           credential_name => 'OBJ_STORE_CRED',
+           username        => '<oci username>',
+           password        => '<auth token>');
+       END;
+       /
+
+     or, preferably, enable the ADB resource principal:
+       EXEC DBMS_CLOUD_ADMIN.ENABLE_RESOURCE_PRINCIPAL();
+     with a dynamic group for the ADB and a policy
+       "Allow dynamic-group adb-dg to read objects in compartment app-compartment",
+     then use credential_name => 'OCI$RESOURCE_PRINCIPAL'.
+
+12.4 Copy the wallet into a database directory:
+
+       CREATE DIRECTORY api_wallet_dir AS 'api_wallet_dir';
+
+       BEGIN
+         DBMS_CLOUD.GET_OBJECT(
+           credential_name => 'OBJ_STORE_CRED',
+           object_uri      => 'https://objectstorage.<region>.oraclecloud.com/n/<namespace>/b/adb-wallets/o/cwallet.sso',
+           directory_name  => 'API_WALLET_DIR');
+       END;
+       /
+
+       -- confirm the file is there
+       SELECT object_name, bytes
+         FROM DBMS_CLOUD.LIST_FILES('API_WALLET_DIR');
+
+       -- get the absolute path = WALLET_DIR_PATH
+       SELECT directory_path FROM dba_directories
+        WHERE directory_name = 'API_WALLET_DIR';
+       -- e.g. /u03/dbfs/1A2B3C.../data/api_wallet_dir
+
+       GRANT READ ON DIRECTORY api_wallet_dir TO MYAPP;
+
+12.5 The wallet path used in calls is:
+
+       'file:' || WALLET_DIR_PATH
+       e.g. 'file:/u03/dbfs/1A2B3C.../data/api_wallet_dir'
+
+     Store it once, e.g. as an APEX Application Substitution String
+     (Shared Components > Application Definition > Substitutions:
+      API_WALLET = file:/u03/dbfs/.../api_wallet_dir), or in a small config
+     table/package constant, instead of hard-coding it everywhere.
+
+12.6 Quick handshake test as MYAPP (before involving APEX):
+
+       DECLARE
+         req  UTL_HTTP.req;
+         resp UTL_HTTP.resp;
+       BEGIN
+         UTL_HTTP.set_wallet('file:/u03/dbfs/<guid>/data/api_wallet_dir');
+         req  := UTL_HTTP.begin_request('https://api.myapp.internal/actuator/health');
+         resp := UTL_HTTP.get_response(req);
+         DBMS_OUTPUT.put_line('HTTP status: ' || resp.status_code);
+         UTL_HTTP.end_response(resp);
+       END;
+       /
+       -- expected: HTTP status: 200
+
+     Note: the wallet replaces the default trust store for these calls, so
+     it must contain every CA needed for the host(s) you call with it.
+
+
+-------------------------------------------------------------------------------
+13. CALL THE SERVICE FROM APEX
+-------------------------------------------------------------------------------
+
+13.1 Web Credential (holds the API secret)
+     App Builder > Workspace Utilities > Web Credentials > Create
+       Name / Static ID: MYAPP_API_CRED
+       Authentication type: Basic / HTTP Header (e.g. X-API-Key) / OAuth2
+                            Client Credentials
+       Valid for URLs: https://api.myapp.internal/
+
+13.2 PL/SQL with APEX_WEB_SERVICE (RECOMMENDED: the wallet path can be passed
+     explicitly on every call)
+
+       DECLARE
+         l_resp CLOB;
+       BEGIN
+         apex_web_service.g_request_headers.delete;
+         apex_web_service.g_request_headers(1).name  := 'Content-Type';
+         apex_web_service.g_request_headers(1).value := 'application/json';
+
+         l_resp := apex_web_service.make_rest_request(
+                     p_url                  => 'https://api.myapp.internal/api/customers',
+                     p_http_method          => 'POST',
+                     p_body                 => '{"name":"ACME"}',
+                     p_credential_static_id => 'MYAPP_API_CRED',
+                     p_wallet_path          => :API_WALLET,   -- 'file:/u03/dbfs/.../api_wallet_dir'
+                     p_transfer_timeout     => 30);
+
+         IF apex_web_service.g_status_code NOT BETWEEN 200 AND 299 THEN
+           raise_application_error(-20001,
+             'API error ' || apex_web_service.g_status_code || ': ' ||
+             dbms_lob.substr(l_resp, 2000, 1));
+         END IF;
+
+         apex_json.parse(l_resp);
+         -- ... apex_json.get_varchar2('id') ...
+       END;
+
+     Tip: wrap this in a package (e.g. MYAPP_API_PKG) so URL, wallet path and
+     credential are defined in one place.
+     p_credential_static_id requires an APEX session; for scheduler jobs call
+     apex_session.create_session(...) first.
+
+13.3 Declarative REST Data Sources (Shared Components > REST Data Sources)
+     REST Data Sources and other declarative web-source features have no
+     per-source wallet field: they use the APEX INSTANCE wallet setting.
+     On Autonomous Database the instance is Oracle-managed, so check whether
+     ADMIN is allowed to set it:
+
+       BEGIN
+         APEX_INSTANCE_ADMIN.SET_PARAMETER(
+           p_parameter => 'WALLET_PATH',
+           p_value     => 'file:/u03/dbfs/<guid>/data/api_wallet_dir');
+         COMMIT;
+       END;
+       /
+
+     CAUTION: if accepted, this wallet becomes the trust store for ALL
+     outbound APEX calls in the instance, so it must also contain the root CAs
+     of any other HTTPS services your apps call - otherwise those break.
+     If the call is not permitted on your ADB, or you do not want an
+     instance-wide change, use 13.2 (PL/SQL) instead: e.g. fill an
+     APEX collection or a pipelined function from the PL/SQL call and base
+     reports on that.
+     Test this in a non-production ADB first.
+
+
+-------------------------------------------------------------------------------
+14. TESTING AND VERIFICATION (inside out)
+-------------------------------------------------------------------------------
+
+  1. Container logs: Spring Boot started on 8080.
+  2. LB backend health: OK.
+  3. From the bastion/test VM in the VCN (needs nsg-lb ingress 443 from it):
+        nslookup api.myapp.internal
+        curl -v --cacert root-ca.crt https://api.myapp.internal/actuator/health
+          (7C: --cacert server.crt)
+        openssl s_client -connect api.myapp.internal:443 \
+          -servername api.myapp.internal -CAfile root-ca.crt -showcerts
+     Expect "Verify return code: 0 (ok)" and the SAN api.myapp.internal.
+  4. From ADB as MYAPP: the UTL_HTTP test in 12.6 returns 200.
+  5. From ADB via APEX (SQL Workshop > SQL Commands):
+        SELECT apex_web_service.make_rest_request(
+                 p_url         => 'https://api.myapp.internal/actuator/health',
+                 p_http_method => 'GET',
+                 p_wallet_path => 'file:/u03/dbfs/<guid>/data/api_wallet_dir')
+          FROM dual;
+     Expect {"status":"UP"}.
+  6. Call the real endpoint with the Web Credential from an APEX page.
+  7. LB access logs show the requests from the ADB private endpoint IP.
+
+
+-------------------------------------------------------------------------------
+15. TROUBLESHOOTING
+-------------------------------------------------------------------------------
+
+ORA-29024: Certificate validation failure
+  -> Wallet not passed (p_wallet_path / UTL_HTTP.set_wallet missing), wrong
+     path (must start with "file:"), wallet lacks the root/intermediate CA,
+     or the LB certificate expired / was replaced by one from a different CA
+     (7C: self-signed cert renewed but wallet not updated).
+
+ORA-28759: failure to open file
+  -> Wallet path wrong, cwallet.sso not in the directory, or missing
+     READ grant on the directory.
+
+ORA-24263: Certificate of the remote server does not match the target address
+  -> URL host does not match the certificate SAN. Use api.myapp.internal,
+     never the IP address.
+
+ORA-24247: network access denied by access control list (ACL)
+  -> ACE missing for the APEX engine schema or the parsing schema, or host /
+     port mismatch (step 11).
+
+ORA-29273 with name resolution failure / ORA-12545
+  -> ROUTE_OUTBOUND_CONNECTIONS not set to PRIVATE_ENDPOINT, private zone not
+     in the VCN's resolver view, or record not published.
+
+ORA-12535 / ORA-29276 (timeouts)
+  -> nsg-adb egress 443 to nsg-lb or nsg-lb ingress from nsg-adb missing.
+
+DBMS_CLOUD.GET_OBJECT hangs / fails after setting ROUTE_OUTBOUND_CONNECTIONS
+  -> adb-subnet needs the Service Gateway route and nsg-adb egress 443 to OSN.
+
+ORA-28860 / ORA-29259 (fatal SSL error / end-of-input)
+  -> Cipher suite / TLS version mismatch; use a TLS 1.2/1.3 cipher suite on
+     the listener; make sure you hit the HTTPS listener.
+
+HTTP 502 from LB  -> backend unhealthy, app not on 0.0.0.0:8080, NSG rules.
+HTTP 504 from LB  -> request longer than listener idle timeout.
+HTTP 401/403      -> Web Credential wrong or not valid for the URL; Spring
+                     Security config.
+
+Container instance fails to pull image
+  -> No Service Gateway route / nsg-app egress to OSN, or missing OCIR policy.
+
+
+-------------------------------------------------------------------------------
+16. SECURITY HARDENING CHECKLIST
+-------------------------------------------------------------------------------
+
+  [ ] No public IPs anywhere: LB private, container in private subnet, ADB
+      private endpoint only. No Internet Gateway in the VCN.
+  [ ] nsg-lb only accepts 443 from nsg-adb (and the test bastion if needed).
+  [ ] nsg-app only accepts 8080 from nsg-lb.
+  [ ] API authenticated; secret stored in an APEX Web Credential restricted
+      to https://api.myapp.internal/.
+  [ ] CA private key: HSM in OCI Vault (7A) or kept offline (7B). Never
+      uploaded to ADB or Object Storage.
+  [ ] Wallet bucket is private; consider deleting cwallet.sso from the
+      bucket after GET_OBJECT (it only contains public CA certs, but keep
+      things tidy).
+  [ ] TLS 1.2+ cipher suite on the listener.
+  [ ] ACEs limited to host api.myapp.internal, port 443, required schemas.
+  [ ] Optional end-to-end TLS: enable SSL on the backend set, run Spring Boot
+      with server.ssl.* on 8443 using a cert from the same private CA, and
+      add the CA to the backend set's "trusted CA" for verification.
+  [ ] LB access/error logs and container logs in OCI Logging.
+  [ ] Alarm / notification before certificate expiry.
+
+
+-------------------------------------------------------------------------------
+17. OPERATIONAL NOTES
+-------------------------------------------------------------------------------
+
+Deploying a new app version (zero downtime):
+  1. Push myapp:1.1 to OCIR.
+  2. Create a new container instance (e.g. 10.0.2.11, nsg-app).
+  3. Add 10.0.2.11:8080 to the backend set; wait for health OK.
+  4. Drain and remove the old backend; delete the old instance.
+  Nothing changes on the database side.
+
+High availability:
+  * Run 2+ container instances in different ADs / fault domains as backends.
+
+Certificate rotation:
+  * 7A: leaf certificate renews automatically on the LB; CA unchanged ->
+    no ADB change. Only when the CA itself is rotated: add the NEW CA cert to
+    the wallet first (wallet can hold old + new), re-upload, GET_OBJECT
+    again (overwrites the file), then rotate.
+  * 7B: issue new server.crt from the same CA, update the LB certificate ->
+    no ADB change.
+  * 7C: new self-signed cert = new trust anchor -> rebuild wallet with the
+    new cert BEFORE switching the LB certificate (put both certs in the
+    wallet during the change).
+
+APEX upgrades:
+  * Re-verify the ACE for the new APEX_xxxxxx schema (step 11.3) and, if
+    used, the instance WALLET_PATH parameter (step 13.3).
+
+===============================================================================
+ END OF DOCUMENT
+===============================================================================
