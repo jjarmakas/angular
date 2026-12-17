@@ -1,0 +1,88 @@
+That changes the direction: the database is now the client. Autonomous Database calls the private load balancer, which forwards to the container. The flow is ADB private endpoint → HTTPS 443 → private load balancer → container on port 8080.
+
+Autonomous DB has three rules for outbound HTTP calls that shape the whole setup. The target must be a hostname, because calling an IP address is blocked. Plain HTTP is refused on both public and private endpoints, so the call has to use HTTPS (or an HTTP proxy when the database is on a private endpoint). The load balancer therefore needs an HTTPS listener and a private DNS name.
+
+1. Set up the network (one VCN with 3 private subnets)
+
+db-subnet for the ADB private endpoint
+lb-subnet for the load balancer
+app-subnet for the container
+NAT and service gateways on app-subnet so the container can pull its image from OCIR
+2. Create network security groups (NSGs)
+
+db-nsg: egress TCP 443 to lb-nsg
+lb-nsg: ingress TCP 443 from db-nsg, and egress TCP 8080 to app-nsg
+app-nsg: ingress TCP 8080 from lb-nsg
+3. Put the Autonomous DB on a private endpoint
+
+Under network access, choose private endpoint only, with db-subnet and db-nsg.
+
+4. Run the container
+
+Create a Container Instance in app-subnet with app-nsg and no public IP. Your app listens on port 8080. Note its private IP.
+
+5. Create the private load balancer
+
+Visibility Private, in lb-subnet with lb-nsg
+Backend: the container's IP on port 8080. Health check: HTTP /health.
+Listener: HTTPS 443, with a certificate for a name like app.internal.example.com
+6. Add private DNS
+
+In the VCN's DNS resolver, create a private zone with an A record that points app.internal.example.com to the load balancer's private IP.
+
+7. Get the database to trust the certificate
+
+If the certificate comes from a public CA, the database trusts it by default.
+If it's self-signed or from a private CA, databases on a private endpoint can use a customer-managed wallet, set with procedures such as UTL_HTTP.SET_WALLET. To do that, upload the wallet to Object Storage, copy it into a database directory with DBMS_CLOUD.GET_OBJECT, then call UTL_HTTP.SET_WALLET with that directory.
+8. Run the SQL in ADB (as ADMIN)
+
+-- Send outbound calls through your VCN
+
+ALTER DATABASE PROPERTY SET
+
+  ROUTE_OUTBOUND_CONNECTIONS = 'PRIVATE_ENDPOINT';
+
+
+
+-- Allow the schema to call the host
+
+BEGIN
+
+  DBMS_NETWORK_ACL_ADMIN.APPEND_HOST_ACE(
+
+    host => 'app.internal.example.com',
+
+    ace  => xs$ace_type(
+
+      privilege_list => xs$name_list('http'),
+
+      principal_name => 'APP_USER',
+
+      principal_type => xs_acl.ptype_db),
+
+    private_target => TRUE);
+
+END;
+
+/
+
+
+
+-- Test
+
+SELECT UTL_HTTP.REQUEST(
+
+  url        => 'https://app.internal.example.com/health',
+
+  https_host => 'app.internal.example.com')
+
+FROM dual;
+
+With the route property set, every outbound connection from the database is held to the egress rules of the private endpoint's VCN. That's why db-nsg needs its egress rule on 443. For REST calls with headers and bodies, use DBMS_CLOUD.SEND_REQUEST or APEX_WEB_SERVICE instead of UTL_HTTP.REQUEST.
+
+If it doesn't work
+
+ORA-24247 (network access denied): the ACL is missing or its host doesn't match the URL's hostname.
+Certificate validation error: the certificate name doesn't match the hostname, or step 7 hasn't been done.
+Timeout: check the 443 rules between db-nsg and lb-nsg. Also note that Oracle says it can take up to two hours for the private endpoint configuration to take effect after you set ROUTE_OUTBOUND_CONNECTIONS.
+Backend unhealthy: the container must listen on 0.0.0.0:8080. Also, a Container Instance gets a new IP each time it's recreated, so the backend set has to be updated (OKE avoids this).
